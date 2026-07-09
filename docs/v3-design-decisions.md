@@ -83,23 +83,27 @@ Typical flow:
   (proposed: `(kind, name)` lexical order) plus a status condition / event warning about the
   overlap. Deterministic, not user-controllable.
 
-### D4 — Image matching: constrained glob substitution ✅
+### D4 — Image matching: prefix swap ✅
 
-- **Globbing replaces regex** for image matching (simpler for the common case).
-- Each `alternatives` entry is both a matcher and a destination template; a wildcard captures the
-  repo path and is substituted across entries. Constrained to remove ambiguity:
-  - **Exactly one trailing `**`**, capturing the repository path.
-  - **Tag / digest is always preserved** and reattached to every alternative unchanged (we never
-    remap tags across mirrors).
-  - **Uniform wildcard shape across entries** (so the single capture maps 1:1 into each template).
+Superseded the earlier glob idea (regex → glob → **plain prefix**; see Q6). No `*`/`**`.
+
+- **Prefixes replace regex** for image matching (simplest form that still covers the common case).
+- Each `alternatives` entry is a **prefix** that is both the matcher and the destination template:
+  - The first entry that is a **prefix of the pod's image** matches; the remainder of the reference
+    (repo path + tag/digest) is the captured suffix.
+  - Routing/copying **swaps** that prefix for another alternative's prefix; the captured suffix is
+    reattached unchanged.
+  - **Tag / digest is always preserved** — we never remap tags across mirrors.
+- Prefix match is on **path-segment boundaries** (so `docker.io/jp` does not match
+  `docker.io/jpetazzo/...`), consistent with the Copier prefix rule (Q4).
 
 Example — Pod requests `docker.io/jpetazzo/foo:v1`:
 
 ```yaml
 alternatives:
-- docker.io/jpetazzo/**               # matches, capture = "foo"
-- ghcr.io/jpetazzo/**                 # → ghcr.io/jpetazzo/foo:v1
-- harbor.enix.io/jpetazzo/mirrors/**  # → harbor.enix.io/jpetazzo/mirrors/foo:v1
+- docker.io/jpetazzo/               # matches, suffix = "foo:v1"
+- ghcr.io/jpetazzo/                 # → ghcr.io/jpetazzo/foo:v1
+- harbor.enix.io/jpetazzo/mirrors/  # → harbor.enix.io/jpetazzo/mirrors/foo:v1
 ```
 
 ### D5 — Field naming ✅
@@ -157,6 +161,8 @@ alternatives:
   reserve the bare name — but mixing prefixed/bare within one API group reads oddly.
 - **This is the one item to put to the whole team rather than decide unilaterally.**
 
+Decision: `ClusterImageRouter` (It names what the user configures and observes, not an emergent property. Status data is not a reason to rename the kind after its primary action. The primary action is routing.)
+
 ### Q2 — `inactive` / source-only semantics & field name ❓
 
 - The `inactive` flag (issue #547) currently means "matched, but excluded from routing alternatives."
@@ -164,6 +170,8 @@ alternatives:
   "harbor active, gitlab inactive" topology gives the Copier nowhere to copy *from*.
 - Pick a name that conveys "not a routing target, but retained for matching and as a copy source"
   (`sourceOnly`? `routeTarget: false`? something clearer than `inactive`).
+
+Decision: since the first item in the list is always taken in priority, the inactive flag isn't useful. If a target should not be used for routing, the user should put it at the end so working alternatives will be considered first. If none are available, configuring the last one as "inactive" would not change anything (beside an additional http call, which is fine).
 
 ### Q3 — Cold-start / pinned-empty-target ❓
 
@@ -173,11 +181,32 @@ alternatives:
   is empty and the only other location is source-only) — that pull fails. Do we allow
   fallback-to-source-even-if-source-only as a last resort, or document it as unsupported?
 
+Decision: based on the decision taken on Q2, this question is now irrelevant.
+
 ### Q4 — Copier ↔ Router binding & credentials ❓
 
 - Does a Copier reference **one** Router or **select many**? (A selector lets one "populate harbor
   from wherever" Copier serve several Routers; a 1:1 ref is simpler for RBAC.)
 - Where do credentials live — push creds for the destination, pull creds for the sources?
+
+Decision: a Copier binds by **destination prefix** (e.g. `harbor.enix.io/jpetazzo/mirrors/`), **not**
+by referencing a Router. It owns that push namespace: it watches every Router status and picks up copy
+jobs whose desired-but-unavailable destination falls under its prefix, copying from any
+currently-available alternative for that image. Rationale: the destination prefix is the real unit
+credentials attach to, so binding there is natural; Copiers become reusable across any number of
+Routers with no N:M refs to manage and no dangling-ref problem; Router and Copier meet implicitly at
+the destination — same "meet at the data, not the identity" principle as the inversion.
+
+Credentials:
+
+- **Pull (from source): the originating Router's creds** for that source alternative — the Router
+  already holds them for availability checks, so no duplication.
+- **Push (to destination): the Copier's own creds, falling back to the originating Router's creds.**
+  Caveat: the Router's creds usually carry only *pull* scope (all availability checks need), so the
+  fallback will often lack push rights — a clear auth error surfaces when it does; it is not silent.
+- The prefix is a **responsibility scope, not a copy trigger** — jobs still originate from Router
+  status (usage-driven preserved); a broad prefix (`harbor.enix.io/**`) does *not* make a Copier a
+  general mover.
 
 ### Q5 — Status hot-path details ❓
 
@@ -186,18 +215,7 @@ alternatives:
   interacts with the existing `checkCache` / `alternativeCache`.
 - Concrete GC field (name, default) for unused-image expiry.
 
-### Q6 — Namespace RBAC / admission SAR ❓
-
-- Decided *not* to rely on an admission-time SubjectAccessReview as the **primary** control: it is
-  **unsound with selector targeting** — the validating webhook fires only on Router writes, but
-  `namespaceSelector` matches a dynamic, unbounded set (relabeling a namespace later silently
-  broadens scope with no re-admission). Sound SAR would require explicit namespace *names* (kills the
-  selector) or a namespace-watching controller (more machinery than a namespaced CRD).
-- A namespaced routing kind (Q1/D8) is sound *by construction*.
-- Open: do we still want SAR as **defense-in-depth** for the cluster kind, and/or restrict the
-  cluster kind's `namespaceSelector` to explicit names for non-admins?
-
-### Q7 — Glob grammar details ❓
+### Q6 — Glob grammar details ❓
 
 - Confirm `**` (repo path, multi-segment) vs a single-segment `*` token, and whether the constrained
   form allows `*` at all.
@@ -205,15 +223,76 @@ alternatives:
   all)?
 - Case sensitivity; behavior on digest-pinned refs (`@sha256:...`) — carried over from v2's skip?
 
-### Q8 — `imagePullPolicy` interaction ❓
+Decision: don't use `*` nor `**`, just write a prefix
+
+### Q7 — `imagePullPolicy` interaction ❓
 
 - v2 has special handling: `Always` pulls the original first unless
   `routing.honorPrioritiesOnAlwaysImagePullPolicy`; `Never` is skipped unless
   `routing.rewriteOnNeverImagePullPolicy`. Does absolute-order routing (D2) change any of this, and
   do the config toggles carry over as-is?
 
-### Q9 — Migration / back-compat from v2 ❓
+Root cause (why the special case exists): the routing/availability model assumes **tag → content is
+stable across locations**. Mutable tags (`:latest`, re-pushed tags) break that — the alternatives can
+hold different bytes, so "use any available" silently serves whatever version a mirror happens to
+hold. `imagePullPolicy: Always` is Kubernetes' signal for "this tag may move, always re-pull", and
+k8s *defaults* `:latest`/untagged to `Always`, so the policy catches the common mutable case for free.
 
-- Is there a conversion path from the five v2 kinds (CISM/ISM/CRIS/RIS/CISA) to the two v3 kinds, or
-  is v3 a clean break with a migration guide?
-- Storage version / conversion webhook, or new API group/version?
+Decision:
+
+- **Default: do not rewrite `Always` containers with a tag-based ref** — leave the original image so
+  the kubelet reaches the upstream source of truth (v2's behaviour, re-expressed for the no-priority
+  model: "routing disabled for `Always` by default" rather than "priority not honored"). Serving
+  stale bytes is a correctness bug; correctness wins by default.
+- **Digest-pinned refs (`@sha256:`) are immutable → route them even under `Always`.** The digest
+  guarantees identical content everywhere. (Revisit v2's blanket *skip* of digest refs — a digest is
+  the ideal mirror candidate, not something to skip.)
+- **Opt-in to route `Always` anyway, at two altitudes:**
+  - Global config `routing.rewriteOnAlwaysImagePullPolicy` (rename of
+    `honorPrioritiesOnAlwaysImagePullPolicy` — "priorities" no longer exists; parallels
+    `rewriteOnNeverImagePullPolicy`).
+  - **Per-Router override** — tag mutability is a property of a specific image set, and a Router *is*
+    a per-image-set object, so the Router is the natural altitude to declare "my tags are immutable,
+    route `Always` for me." Finer and more correct than the global-only flag.
+- **`Never`: keep skipped by default** (the node must already hold the image under its original name;
+  rewriting to a mirror name it lacks would break it), keep the `rewriteOnNeverImagePullPolicy`
+  opt-in.
+- **One decision covers both pillars:** because the Copier only acts on images routing wanted at a
+  mirror but found unavailable, the `Always`-bypass default *automatically* prevents the Copier from
+  freezing a mutable tag into a mirror — no separate rule needed (and there is no clean way to keep a
+  mutable tag fresh in a mirror anyway: polling upstream for tag moves defeats rate-limit avoidance).
+- **Documented limitation:** `imagePullPolicy` is a proxy, not a guarantee. The gap is a non-`latest`
+  tag re-pushed with `IfNotPresent`, which can serve stale content — arguably a misconfiguration.
+  State plainly: *kuik assumes tags are immutable; use `Always` or digest pins for mutable content.*
+
+Considered alternative / evolution — **digest-based freshness validation** ❓ (open, likely v3.x):
+
+Instead of proxying mutability through `imagePullPolicy`, verify *content identity*: store each
+alternative's digest in status and route to an alternative only when its digest matches the
+**authoritative** one. More principled than the policy proxy and lets even mutable tags (`:latest`)
+benefit from mirrors *safely* — it can subsume Q7 (route `Always` iff the digest matches, else hit
+upstream). Not adopted for v3.0 because of the following, which must be resolved first:
+
+- **Reference must be the *authoritative* alternative, not "the first in the list."** Under D2 the
+  first alternative is the most-preferred-*for-availability* location (e.g. the local harbor mirror) —
+  precisely the one that can be stale. Freshness needs the upstream where the tag is published, which
+  is a *different axis* from the availability ranking. Requires an explicit "source of truth" marker
+  (or a rule like "authority = the upstream/last entry").
+- **Cost is near-free where already probed, amortized elsewhere.** The availability check is already a
+  manifest `HEAD` carrying the digest (`Docker-Content-Digest`), so capturing digests for probed
+  alternatives adds no calls. The only extra cost is probing the authoritative source when
+  first-available routing stops early — amortized to one check per D7 freshness window.
+- **Multi-arch + platform filtering breaks naive index-digest equality.** Faithful copies preserve
+  digests, but the Copier's `Mirroring.Platforms` filter produces a smaller, different index → a
+  correct mirror looks "stale." Compare the **per-platform manifest digest the node will pull**, not
+  the index digest — or accept that platform-filtered mirrors can't use strict equality. Main
+  implementation hazard.
+- **Freshness optimizer, not an availability mechanism.** It narrows the mutable-tag race to the
+  freshness window (doesn't close it), and it can only validate while the authority is reachable —
+  when upstream is down (the prime availability scenario) it degrades to "serve the last-known mirror
+  copy anyway" (stale > nothing). Frame it accordingly.
+- **Reopens Copier scope.** When the authority's digest moves, the mirror becomes "invalid", which
+  should trigger the Copier to **re-copy/refresh** it — i.e. the Copier deliberately chasing mutable
+  tags, the thing the Q7 default avoids. More availability, more upstream polling, more scope.
+- Digest-pinned refs (`@sha256:`) need no check — already immutable (consistent with the decision
+  above).
