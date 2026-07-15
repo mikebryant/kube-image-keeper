@@ -1,5 +1,14 @@
 # kuik v3 — CRD redesign: decisions & open questions
 
+> [!IMPORTANT]
+> This document tracks questions and decisions about the spec for version 3 of kuik, which is defined in [docs/v3](./v3) directory.
+
+**Versions:**
+
+- [specv1](https://github.com/enix/kube-image-keeper/blob/v3-design.specv1/docs/v3-design-decisions.md)
+
+---
+
 > [!NOTE]
 > Working design doc. Nothing here is final: the meeting minutes explicitly reserve time to
 > validate the direction and to let Solvik contribute before we commit. Legend below marks how
