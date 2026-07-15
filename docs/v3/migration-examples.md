@@ -382,8 +382,8 @@ things the current draft does not yet nail down:
 3. **Image-level `exclude` has no home.** v2 excludes `cloudnative-pg` from the mirror; v3 routers
    have [no image dimension](./clusterimagerouter.md#fields) (image scoping is done by prefixes).
    Unlike the bitnami excludes (case 3), this one *matters*: without it the copier will happily copy
-   cloudnative-pg into harbor and routing will prefer it. The v3-idiomatic fix is a **second,
-   higher-priority router** that shadows the global one for those images:
+   cloudnative-pg into harbor and routing will prefer it. The v3-idiomatic fix is a **second, more
+   specific router** that shadows the global one for those images:
 
    ```yaml
    apiVersion: kuik.enix.io/v1alpha1
@@ -391,15 +391,17 @@ things the current draft does not yet nail down:
    metadata:
      name: cloudnative-pg-no-mirror
    spec:
-     priority: -100                          # lower than the global mirror → wins the overlap
      alternatives:
      - ghcr.io/cloudnative-pg/               # single alternative = itself → never mirrored
    ```
 
-   This works via the [D3](../v3-design-decisions.md#d3--priority-cross-cr-only-) cross-router
-   tie-break, but it is strictly less expressive than a regex exclude: v2's `.+/cloudnative-pg/...`
-   matches the repo from *any* registry, whereas each shadow router pins one `registry/path`. Multiple
-   source registries → multiple shadow routers.
+   This works cleanly under the [D3](../v3-design-decisions.md#d3--priority-cross-cr-only-)
+   **most-specific-match-wins** rule: for a `ghcr.io/cloudnative-pg/*` image the global mirror's empty
+   prefix and this router's `ghcr.io/cloudnative-pg/` both match, and the longer prefix wins — **no
+   `priority` tuning needed**, and no overlap warning (different specificity is resolved by design).
+   The one residual limitation vs. a regex exclude: v2's `.+/cloudnative-pg/...` matches the repo from
+   *any* registry, whereas each shadow router pins one `registry/path`. Multiple source registries →
+   multiple shadow routers.
 
 4. **`cleanup.retention: 168h` → the copier / status GC.** Time-boxed cleanup of unused mirrored
    images maps onto the usage-driven copier plus the router-status
@@ -453,13 +455,17 @@ empty-prefix alternative, so it can never change an image, but still records ava
 
 - It **depends on the same unspecified empty-prefix entry** as case 5 — monitor-all is impossible
   without it.
-- Two catch-all routers **collide.** `monitor-all` and `enix-harbor-global` both match every image,
-  so every image is now an "overlap," firing the
-  [`OverlappingRouter`](./clusterimagerouter.md#status) condition constantly. The overlap machinery
-  was designed for *accidental* overlaps; a deliberate global observer turns it into permanent noise.
-  The design may need an explicit "observe-only / non-routing" router marker that is exempt from
-  overlap accounting — which starts to look like the Monitor CRD
-  [D1](../v3-design-decisions.md#d1--crd-set--responsibilities-) deliberately removed.
+- **A catch-all monitor always *loses* routing — so does it ever observe anything?** `monitor-all`
+  overlaps every other router on every image, and with its `priority: 9999` it loses every one of
+  those overlaps (correctly — it must never change routing). The
+  [most-specific / lowest-priority-wins](../v3-design-decisions.md#d3--priority-cross-cr-only-) rule
+  cleanly *silences* those overlaps (no `ConflictingRouter` noise, because they are resolved by
+  priority, not ambiguous). But it raises the real question: **does the webhook record an observed
+  image into *every* matching router's status, or only the winner's?** If only the winner's, a
+  perpetual-loser monitor observes *nothing* and the pattern is useless; if all matching routers
+  record, monitor-all works but every image is now written into two statuses. This is an open
+  [Q5](../v3-design-decisions.md#q5--status-hot-path-details-) hot-path decision that "monitor all"
+  forces into the open.
 - The `exclude: [harbor.enix.io/mk8s-mirror/.+]` (don't monitor the mirror namespace itself) again
   has no image-dimension home — same gap as case 5.
 
@@ -485,8 +491,8 @@ even made the bitnami excludes (case 3) *unnecessary*. On comprehensibility, v3 
 | --- | --- | --- | --- |
 | G1 | **Empty-prefix / catch-all alternative** is required to match across all registries, but is undefined in the spec. | 5, 6 | High — blocks global mirror & monitor-all |
 | G2 | **Source host → destination path** convention (`harbor/…/docker.io/library/nginx`) for global mirrors is unspecified in the prefix-swap rule. | 5 | High — blocks global mirror |
-| G3 | **No image-level `exclude`** on routers; must be emulated with shadow routers, which lose cross-registry regex reach. | 5, 6 | Medium — workaround exists, less expressive |
-| G4 | **Two catch-all routers collide** on the overlap machinery; monitor-only routing has no first-class marker. | 6 | Medium — ergonomic / noise |
+| G3 | **No image-level `exclude`** on routers; emulated with a more-specific shadow router (clean under most-specific-wins, no priority tuning), but still one router per source registry vs. one cross-registry regex. | 5, 6 | Low/Medium — clean workaround, less reach |
+| G4 | **Perpetual-loser monitor**: a catch-all monitor always loses routing, so "monitor all" only works if status is recorded in *every* matching router, not just the winner (open Q5). | 6 | Medium — needs a hot-path decision |
 
 **Two smaller spec clarifications:**
 

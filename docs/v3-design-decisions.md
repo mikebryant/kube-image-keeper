@@ -88,9 +88,20 @@ Typical flow:
 - **Cross-CR interleaving at equal priority is not a supported use case.** You cannot express
   "A's entry 1 > B's entry 1 > A's entry 2". If you need interleaving, the entries belong in one
   Router. Different intents ⇒ different priorities.
-- When two equal-priority Routers match the same image, resolution is a **deterministic tie-break**
-  (proposed: `(kind, name)` lexical order) plus a status condition / event warning about the
-  overlap. Deterministic, not user-controllable.
+- When two equal-priority Routers match the same image, the router whose **matching prefix is more
+  specific wins** — the **longest matching `alternatives` prefix by character length**, the same
+  longest-prefix rule the Copier uses for overlapping destination prefixes (Q4). This is the common,
+  *intended* overlap: a broad router (e.g. `docker.io/`) and a narrower one (`docker.io/library/`)
+  both match, and the narrower one is meant to win — no priority juggling required. It is resolution
+  by construction, not a warning-worthy conflict.
+  - Rationale: precision is a natural, user-visible signal of intent ("I wrote a more specific rule
+    *because* I want it to take precedence here"), and reusing the Copier's rule keeps one overlap
+    model across both kinds.
+  - **Only when the matching prefix is *identical*** (same priority *and* same matching prefix — e.g.
+    two routers that both carry `docker.io/library/`) is the overlap a genuine **conflict**. Then fall
+    back to a **deterministic tie-break** (proposed: `(kind, name)` lexical order) plus a
+    `ConflictingRouter` status condition / event. This is the only case that warns; different-specificity
+    overlaps are silent because they are resolved by design.
 
 ### D4 — Image matching: prefix swap ✅
 
