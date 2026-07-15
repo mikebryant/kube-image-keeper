@@ -116,6 +116,8 @@ Superseded the earlier glob idea (regex → glob → **plain prefix**; see Q6). 
   - **Tag / digest is always preserved** — we never remap tags across mirrors.
 - Prefix match is on **path-segment boundaries** (so `docker.io/jp` does not match
   `docker.io/jpetazzo/...`), consistent with the Copier prefix rule (Q4).
+- The prefix selects candidacy and captures the swap suffix; an **image-dimension filter can further
+  refine** which matched images the Router governs (exclusions) — see D9.
 
 Example — Pod requests `docker.io/jpetazzo/foo:v1`:
 
@@ -167,6 +169,35 @@ alternatives:
   cluster-admin-over-routing.
 - A **namespaced routing kind is reserved for later**, when a real multi-tenant ask lands — it is the
   *sound* way to get per-namespace RBAC (see open question Q6).
+
+### D9 — Image-dimension filter: post-prefix refinement 🟡
+
+The docs-first migration exercise ([`docs/v3/migration-examples.md`](./v3/migration-examples.md))
+surfaced a real gap: with prefixes as the *only* image-scoping mechanism, there was no way to say
+"mirror everything **except** cloudnative-pg" or "monitor everything **except** the mirror namespace"
+— exclusions that v2 expressed with `imageFilter`. So:
+
+- **The Router *does* use `spec.filter`'s image dimension** (reverses the earlier "image dimension is
+  not used for routers"). It is **not a new field** — the unified `Filter` already carries an image
+  dimension (`Filter.BuildImageFilter()`); v3 simply stops disabling it for routers.
+- **It applies *after* prefix match, as a refinement, not the primary matcher.** A prefix still does
+  the two structural jobs — decide candidacy and capture the swap suffix. Once a prefix matches, the
+  **original image reference** is tested against the filter's image `include`/`exclude` (regex,
+  default-allow when `include` is empty). Both must pass for the router to apply; otherwise the image
+  falls through to the next router / keeps its original image.
+- **Clean division of labour:** the **prefix is topology** ("where the same image lives" + the
+  destination template); the **image filter is scope** ("which images this policy governs"). They are
+  different axes, so having both is not redundant — it is the reason a single global-mirror Router can
+  now carve out exceptions without a shadow Router.
+- **Per-Router, not per-alternative.** This handles *whole-Router* exclusions (drop an image from the
+  policy entirely). It deliberately does **not** resurrect v2's *per-upstream* `imageFilter`: excluding
+  an image from *one* alternative but not others is unnecessary under first-available routing — a
+  missing image at one alternative simply isn't available and routing skips it (the same reasoning
+  that retired `inactive`, Q2, and made the bitnami per-upstream excludes vanish in the migration
+  exercise). One image-scope axis per Router; intra-Router selectivity stays the availability check's
+  job.
+- Resolves migration-exercise gap **G3**; the global mirror (case 5) and monitor-all (case 6) now
+  translate almost 1:1 from their v2 `imageFilter.exclude`.
 
 ## Open questions
 

@@ -337,6 +337,9 @@ kind: ClusterImageRouter
 metadata:
   name: enix-harbor-global
 spec:
+  filter:
+    exclude:
+    - image: .+/cloudnative-pg/(postgresql|cloudnative-pg):.+   # 1:1 with the v2 imageFilter.exclude
   alternatives:
   - harbor.enix.io/enix-k8s-mirror/   # preferred; suffix = the WHOLE original ref, host included
   - ""                                # empty prefix = matches any image, at its original location
@@ -356,11 +359,13 @@ spec:
     namespace: kuik-system
 ```
 
-**Verdict: 🟡 exposes three genuine gaps.** The good news first: `priority: -10` ("prefer the mirror
+**Verdict: 🟡 down to two genuine gaps.** The good news first: `priority: -10` ("prefer the mirror
 over the original") maps *beautifully* to **list order** — harbor first, original last. This is
 exactly the [D2](../v3-design-decisions.md#d2--routing-ordered-list-absolute-order-) motivating case,
-and it validates dropping the signed per-CR priority. But making a *global* mirror work forces three
-things the current draft does not yet nail down:
+and it validates dropping the signed per-CR priority. And the `cloudnative-pg` exclude now maps 1:1
+via the [image-dimension filter (D9)](../v3-design-decisions.md#d9--image-dimension-filter-post-prefix-refinement-)
+— see item 3. But making a *global* mirror work still forces two things the current draft does not yet
+nail down:
 
 1. **An empty-prefix (catch-all / passthrough) alternative is required — and it is not in the spec.**
    With no wildcards ([Q6](../v3-design-decisions.md#q6--glob-grammar-details-)), the only way for a
@@ -379,29 +384,14 @@ things the current draft does not yet nail down:
    mirror is the one pattern where the host is data. The prefix-swap rule in
    [D4](../v3-design-decisions.md#d4--image-matching-prefix-swap-) needs an explicit clause for this.
 
-3. **Image-level `exclude` has no home.** v2 excludes `cloudnative-pg` from the mirror; v3 routers
-   have [no image dimension](./clusterimagerouter.md#fields) (image scoping is done by prefixes).
-   Unlike the bitnami excludes (case 3), this one *matters*: without it the copier will happily copy
-   cloudnative-pg into harbor and routing will prefer it. The v3-idiomatic fix is a **second, more
-   specific router** that shadows the global one for those images:
-
-   ```yaml
-   apiVersion: kuik.enix.io/v1alpha1
-   kind: ClusterImageRouter
-   metadata:
-     name: cloudnative-pg-no-mirror
-   spec:
-     alternatives:
-     - ghcr.io/cloudnative-pg/               # single alternative = itself → never mirrored
-   ```
-
-   This works cleanly under the [D3](../v3-design-decisions.md#d3--priority-cross-cr-only-)
-   **most-specific-match-wins** rule: for a `ghcr.io/cloudnative-pg/*` image the global mirror's empty
-   prefix and this router's `ghcr.io/cloudnative-pg/` both match, and the longer prefix wins — **no
-   `priority` tuning needed**, and no overlap warning (different specificity is resolved by design).
-   The one residual limitation vs. a regex exclude: v2's `.+/cloudnative-pg/...` matches the repo from
-   *any* registry, whereas each shadow router pins one `registry/path`. Multiple source registries →
-   multiple shadow routers.
+3. **Image-level `exclude` — RESOLVED by the image-dimension filter.** v2 excludes `cloudnative-pg`
+   from the mirror. This is now the `spec.filter.exclude` `image` entry shown in the router above,
+   introduced by [D9](../v3-design-decisions.md#d9--image-dimension-filter-post-prefix-refinement-):
+   the prefix decides candidacy, the image filter refines scope. It is a **1:1 translation** of the v2
+   `imageFilter.exclude`, including its cross-registry regex reach (`.+/cloudnative-pg/...`), because
+   the filter tests the *original image reference* — no per-registry shadow routers needed. This
+   matters here (unlike the bitnami excludes in case 3): without it the copier would copy
+   cloudnative-pg into harbor and routing would prefer it.
 
 4. **`cleanup.retention: 168h` → the copier / status GC.** Time-boxed cleanup of unused mirrored
    images maps onto the usage-driven copier plus the router-status
@@ -442,6 +432,9 @@ metadata:
   name: monitor-all
 spec:
   priority: 9999      # never wins routing; exists only to observe
+  filter:
+    exclude:
+    - image: harbor.enix.io/mk8s-mirror/.+   # 1:1 with the v2 imageFilter.exclude (D9)
   alternatives:
   - ""                # empty prefix = every image, at its original location
 ```
@@ -451,7 +444,9 @@ spec:
 there is **no standalone monitor**: availability data only exists for images some router matches. To
 reproduce "monitor all" you build a router that matches everything and routes nowhere — a single
 empty-prefix alternative, so it can never change an image, but still records availability in
-`.status`. `unusedImageExpiry: 168h` maps cleanly to the status GC. Three frictions:
+`.status`. `unusedImageExpiry: 168h` maps cleanly to the status GC, and the mirror-namespace
+`exclude` maps 1:1 to the [image-dimension filter (D9)](../v3-design-decisions.md#d9--image-dimension-filter-post-prefix-refinement-).
+Two frictions remain:
 
 - It **depends on the same unspecified empty-prefix entry** as case 5 — monitor-all is impossible
   without it.
@@ -466,8 +461,6 @@ empty-prefix alternative, so it can never change an image, but still records ava
   record, monitor-all works but every image is now written into two statuses. This is an open
   [Q5](../v3-design-decisions.md#q5--status-hot-path-details-) hot-path decision that "monitor all"
   forces into the open.
-- The `exclude: [harbor.enix.io/mk8s-mirror/.+]` (don't monitor the mirror namespace itself) again
-  has no image-dimension home — same gap as case 5.
 
 This is the one example where the two-CRD collapse has a real ergonomic cost. It is worth deciding
 whether "monitor images no router needs" is a use case v3 supports at all, or one it consciously
@@ -485,13 +478,16 @@ per-upstream `imageFilter` regexes entirely (cases 1–4) and turned v2's crypti
 even made the bitnami excludes (case 3) *unnecessary*. On comprehensibility, v3 wins clearly for the
 80% case.
 
-**Four concrete gaps surfaced**, all in the "everything" and cross-scope cases:
+**Gaps surfaced** (all in the "everything" and cross-scope cases). G3, the image-level exclude, was
+closed during this exercise by adding the
+[image-dimension filter (D9)](../v3-design-decisions.md#d9--image-dimension-filter-post-prefix-refinement-);
+two high-severity gaps remain:
 
 | # | Gap | Seen in | Severity |
 | --- | --- | --- | --- |
 | G1 | **Empty-prefix / catch-all alternative** is required to match across all registries, but is undefined in the spec. | 5, 6 | High — blocks global mirror & monitor-all |
 | G2 | **Source host → destination path** convention (`harbor/…/docker.io/library/nginx`) for global mirrors is unspecified in the prefix-swap rule. | 5 | High — blocks global mirror |
-| G3 | **No image-level `exclude`** on routers; emulated with a more-specific shadow router (clean under most-specific-wins, no priority tuning), but still one router per source registry vs. one cross-registry regex. | 5, 6 | Low/Medium — clean workaround, less reach |
+| ~~G3~~ | ~~**No image-level `exclude`** on routers.~~ **Resolved:** [D9](../v3-design-decisions.md#d9--image-dimension-filter-post-prefix-refinement-) re-enables `spec.filter`'s `image` dimension as a post-prefix refinement — a 1:1 translation of v2's `imageFilter.exclude`, full cross-registry regex reach. | 5, 6 | ✅ Resolved |
 | G4 | **Perpetual-loser monitor**: a catch-all monitor always loses routing, so "monitor all" only works if status is recorded in *every* matching router, not just the winner (open Q5). | 6 | Medium — needs a hot-path decision |
 
 **Two smaller spec clarifications:**
@@ -503,10 +499,14 @@ even made the bitnami excludes (case 3) *unnecessary*. On comprehensibility, v3 
 
 **The through-line:** v3 is excellent at *"these N registries hold the same images, prefer them in
 this order"* — the case it was designed for and the majority of real config. It gets awkward exactly
-at the *"do something to every image regardless of source"* patterns (global mirror, monitor-all),
-which is where v2's registry-independent regex `imageFilter` was doing load-bearing work that prefixes
-cannot. Whether to close that with an empty-prefix + host-embedding convention (G1/G2) or to
-consciously scope those patterns out of v3 is the main design decision this exercise raises.
+at the *"do something to every image regardless of source"* patterns (global mirror, monitor-all).
+Part of what made those hard — v2's registry-independent regex `imageFilter` for **exclusions** — is
+now recovered by the [image-dimension filter (D9)](../v3-design-decisions.md#d9--image-dimension-filter-post-prefix-refinement-),
+which cleanly separates *topology* (prefixes) from *scope* (the filter). What remains is the
+**catch-all** itself: matching across every source registry needs an empty-prefix alternative (G1)
+and, for a global pull-through, a convention for folding the source host into the destination path
+(G2). Whether to bless that empty-prefix + host-embedding convention or to consciously scope global
+pull-through out of v3 is the main design decision this exercise still raises.
 
 ## See also
 

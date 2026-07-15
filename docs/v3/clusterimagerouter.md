@@ -67,13 +67,40 @@ spec:
 "Maximize availability" means *find an available copy* — order encodes your preference **among**
 available copies, and the availability check still stops at the first one that is actually up.
 
+### Scoping images with the filter
+
+Prefixes decide *where the same image lives*; `spec.filter`'s **image dimension** decides *which of
+the matched images this router governs*. It runs **after** prefix match, testing the Pod's original
+image reference against `include` / `exclude` regexes (default-allow when `include` is empty). If it
+excludes the image, the router does not apply — the image falls through to the next router or keeps
+its original.
+
+This is how you carve exceptions out of a broad router. For example, mirror everything except one
+project:
+
+```yaml
+spec:
+  filter:
+    exclude:
+    - image: .+/cloudnative-pg/(postgresql|cloudnative-pg):.+
+  alternatives:
+  - harbor.enix.io/enix-k8s-mirror/
+  - ""    # every other image, at its original location
+```
+
+> [!NOTE]
+> The image filter is **per router**, not per alternative. To drop an image from *one* alternative
+> but keep it on others, you don't need to configure anything: an image absent from an alternative
+> simply isn't available there, and routing skips it. Use the image filter only to remove an image
+> from the router's scope entirely.
+
 ## Fields
 
 | Field | Required | Description |
 | --- | --- | --- |
 | `spec.alternatives[]` | ✅ | Ordered list of registry+path prefixes that hold the same images. Order is the absolute preference order (first = most preferred). Matched by prefix swap on path-segment boundaries. |
 | `spec.priority` | | Cross-router precedence: when two routers match the same image, the one with the **lowest** `priority` wins. Signed integer, default `0`. At **equal** priority, the router with the **more specific (longer) matching prefix** wins. Does **not** reorder alternatives within a router (that is `alternatives` order). |
-| `spec.filter` | | Selects which Pods / namespaces this router applies to (label, annotation and namespace dimensions). Image scoping is done by the `alternatives` prefixes, so the filter's `image` dimension is not used here. See [Resource filtering](../concepts/resource-filtering.md). |
+| `spec.filter` | | Selects which Pods / namespaces / images this router applies to (label, annotation, namespace and `image` dimensions). Prefix matching decides candidacy and captures the swap suffix; the `image` dimension then **refines** which matched images the router governs (typically exclusions) — see [Scoping images with the filter](#scoping-images-with-the-filter). See [Resource filtering](../concepts/resource-filtering.md). |
 | `spec.rewriteOnAlwaysImagePullPolicy` | | Per-router override: route containers with `imagePullPolicy: Always` even for tag-based refs. Defaults to the global `routing.rewriteOnAlwaysImagePullPolicy`. See [Mutable tags](#mutable-tags-and-imagepullpolicy). |
 
 ### Priority (cross-router only)
